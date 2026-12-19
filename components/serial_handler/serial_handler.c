@@ -100,13 +100,17 @@ static void uart_event_task(void *pvParameters)
             case UART_DATA:
                 // Only call callback if not flashing and callback is registered
                 if (!atomic_load(&s_transport.is_flashing) && s_transport.data_callback) {
-                    size_t buffered_len;
+                    size_t buffered_len = 0;
                     uart_get_buffered_data_len(SLAVE_UART_NUM, &buffered_len);
-                    const int read = uart_read_bytes(SLAVE_UART_NUM, dtmp, MIN(buffered_len, SLAVE_UART_BUF_SIZE), portMAX_DELAY);
-                    ESP_LOGD(TAG, "UART -> Bridge Callback (%d bytes)", read);
-                    ESP_LOG_BUFFER_HEXDUMP("UART RX", dtmp, read, ESP_LOG_DEBUG);
+                    if (buffered_len > 0) {
+                        const int read = uart_read_bytes(SLAVE_UART_NUM, dtmp, MIN(buffered_len, SLAVE_UART_BUF_SIZE), portMAX_DELAY);
+                        if (read > 0) {
+                            ESP_LOGD(TAG, "UART -> Bridge Callback (%d bytes)", read);
+                            ESP_LOG_BUFFER_HEXDUMP("UART RX", dtmp, read, ESP_LOG_DEBUG);
 
-                    s_transport.data_callback(dtmp, read);
+                            s_transport.data_callback(dtmp, read);
+                        }
+                    }
                 }
                 // Note: When flashing, ESP loader will read data directly from UART
                 break;
