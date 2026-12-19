@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2020-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -22,7 +22,7 @@ static const char *TAG = "eub_vendor";
 #define USB_BUSY_TOUT_US    100000 /* 100ms */
 
 typedef struct {
-    uint8_t ep_in;
+    volatile uint8_t ep_in;
     uint8_t ep_out;
     TaskHandle_t usb_tx_task_handle;
     uint8_t epout_buf[EUB_VENDORD_EPSIZE];  /* Endpoint Transfer buffer */
@@ -44,6 +44,9 @@ static void eub_vendord_reset(uint8_t rhport)
 
     s_eub_vendord_itf.ep_in = 0;
     s_eub_vendord_itf.ep_out = 0;
+    if (s_eub_vendord_itf.usb_tx_task_handle) {
+        xTaskNotifyGive(s_eub_vendord_itf.usb_tx_task_handle);
+    }
     /* do not reset the FreeRTOS handlers */
 }
 
@@ -60,7 +63,9 @@ static uint16_t eub_vendord_open(uint8_t rhport, tusb_desc_interface_t const *de
     eub_vendord_interface_t *p_vendor = &s_eub_vendord_itf;
 
     // Open endpoint pair with usbd helper
-    usbd_open_edpt_pair(rhport, p_desc, desc_intf->bNumEndpoints, TUSB_XFER_BULK, &p_vendor->ep_out, &p_vendor->ep_in);
+    uint8_t ep_in = 0;
+    usbd_open_edpt_pair(rhport, p_desc, desc_intf->bNumEndpoints, TUSB_XFER_BULK, &p_vendor->ep_out, &ep_in);
+    p_vendor->ep_in = ep_in;
 
     ESP_LOGI(TAG, "EP_OUT:0x%x EP_IN:0x%x", p_vendor->ep_out, p_vendor->ep_in);
 
@@ -173,19 +178,20 @@ static bool eub_endpt_transfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buf, ui
 {
     uint64_t end = esp_timer_get_time() + USB_BUSY_TOUT_US;
 
-    while (usbd_edpt_busy(rhport, ep_addr)) {
+    while (!usbd_edpt_claim(rhport, ep_addr)) {
         if (esp_timer_get_time() > end) {
-            ESP_LOGE(TAG, "usbd_edpt_busy timeout!");
+            ESP_LOGE(TAG, "usbd_edpt_claim timeout!");
             return false;
         }
+        taskYIELD();
     }
 
-    return usbd_edpt_xfer(s_rhport, ep_addr, buf, total_bytes);
+    return usbd_edpt_xfer(rhport, ep_addr, buf, total_bytes);
 }
 
 static bool eub_vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes)
 {
-    TU_VERIFY(xferred_bytes > 0 && xferred_bytes <= 64, false);
+    TU_VERIFY(xferred_bytes <= EUB_VENDORD_EPSIZE, false);
     TU_VERIFY(ep_addr == s_eub_vendord_itf.ep_out || ep_addr == s_eub_vendord_itf.ep_in, false);
 
     const uint8_t ep_dir = tu_edpt_dir(ep_addr);
@@ -193,13 +199,17 @@ static bool eub_vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t r
     ESP_LOGD(TAG, "%s xfer from ep:%x recvd:%" PRId32 " bytes", __func__, ep_addr, xferred_bytes);
 
     if (ep_dir == TUSB_DIR_IN) {
-        /* nothing to do for now */
+        if (s_eub_vendord_itf.usb_tx_task_handle) {
+            xTaskNotifyGive(s_eub_vendord_itf.usb_tx_task_handle);
+        }
         return true;
     } else if (ep_dir == TUSB_DIR_OUT) {
-        esp_err_t process_result = debug_probe_process_data(s_eub_vendord_itf.epout_buf, xferred_bytes);
-        if (process_result != ESP_OK) {
-            ESP_LOGW(TAG, "Debug probe failed to process data: %s", esp_err_to_name(process_result));
-            eub_abort();
+        if (xferred_bytes > 0) {
+            esp_err_t process_result = debug_probe_process_data(s_eub_vendord_itf.epout_buf, xferred_bytes);
+            if (process_result != ESP_OK) {
+                ESP_LOGW(TAG, "Debug probe failed to process data: %s", esp_err_to_name(process_result));
+                eub_abort();
+            }
         }
 
         // Prepare for next incoming data
@@ -222,12 +232,25 @@ static void usb_send_task(void *pvParameters)
 
     for (;;) {
         uint8_t *buf_copy = debug_probe_get_data_to_send(&total_bytes, portMAX_DELAY);
+        uint8_t ep_in = s_eub_vendord_itf.ep_in;
 
-        if (!eub_endpt_transfer(s_rhport, s_eub_vendord_itf.ep_in, buf_copy, total_bytes)) {
-            ESP_LOGE(TAG, "USB transfer error on EP:%x", s_eub_vendord_itf.ep_in);
-            eub_abort();
+        if (!ep_in) {
+            debug_probe_free_sent_data(buf_copy);
+            continue;
         }
 
+        /* Clear any stale notification from a prior reset before starting the transfer */
+        ulTaskNotifyTake(pdTRUE, 0);
+
+        if (!eub_endpt_transfer(s_rhport, ep_in, buf_copy, total_bytes)) {
+            ESP_LOGE(TAG, "USB transfer error on EP:%x", ep_in);
+            debug_probe_free_sent_data(buf_copy);
+            eub_abort();
+            continue;
+        }
+
+        /* Keep buf_copy pinned in the ringbuffer until the async DMA IN transfer completes or USB resets */
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         debug_probe_free_sent_data(buf_copy);
     }
 
