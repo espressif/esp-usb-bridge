@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2020-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -27,14 +27,13 @@ static RingbufHandle_t s_jtag_sndbuf = NULL;
 
 static esp_chip_model_t s_target_model;
 static TaskHandle_t s_jtag_task_handle = NULL;
-static uint8_t s_tdo_bytes[1024];
+static uint8_t s_tdo_bytes[DEBUG_PROBE_PACKET_SIZE];
 static uint16_t s_total_tdo_bits = 0;
-static uint16_t s_usb_sent_bits = 0;
 
-#define ROUND_UP_BITS(x)        ((x + 7) & (~7))
+#define ROUND_UP_BITS(x)        (((x) + 7) & (~7))
 
 /* esp usb serial protocol specific definitions */
-#define JTAG_PROTO_MAX_BITS      DEBUG_PROBE_PACKET_SIZE * 8
+#define JTAG_PROTO_MAX_BITS     (DEBUG_PROBE_PACKET_SIZE * 8)
 #define JTAG_PROTO_CAPS_VER     1   /*Version field. */
 typedef struct __attribute__((packed))
 {
@@ -209,6 +208,21 @@ debug_probe_cmd_response_t esp_usb_jtag_handle_command(uint8_t cmd, uint16_t wVa
     return response;
 }
 
+static void flush_tdo_bytes(void)
+{
+    if (s_total_tdo_bits == 0) {
+        return;
+    }
+
+    const size_t n_bytes = ROUND_UP_BITS(s_total_tdo_bits) / 8;
+    esp_err_t send_result = esp_usb_jtag_send_data(s_tdo_bytes, n_bytes);
+    if (send_result != ESP_OK) {
+        ESP_LOGE(TAG, "JTAG send buffer full, dropping data.");
+    }
+    memset(s_tdo_bytes, 0x00, n_bytes);
+    s_total_tdo_bits = 0;
+}
+
 inline static void do_jtag_one(const uint8_t tdo_req, const uint8_t tms_tdi_mask)
 {
     debug_probe_write_tmstck(tms_tdi_mask);
@@ -220,6 +234,10 @@ inline static void do_jtag_one(const uint8_t tdo_req, const uint8_t tms_tdi_mask
     }
 
     debug_probe_tck_clr();
+
+    if (s_total_tdo_bits >= JTAG_PROTO_MAX_BITS) {
+        flush_tdo_bytes();
+    }
 }
 
 static void esp_usb_jtag_task(void *pvParameters)
@@ -269,7 +287,12 @@ static void esp_usb_jtag_task(void *pvParameters)
             case CMD_REP2:
             case CMD_REP3:
                 //(r1*2+r0)<<(2*n)
-                cmd_rpt_cnt = (cmd - CMD_REP0) << (2 * rep_cnt++);
+                if (rep_cnt < 15) {
+                    cmd_rpt_cnt = (cmd - CMD_REP0) << (2 * rep_cnt++);
+                } else {
+                    ESP_LOGW(TAG, "CMD_REP repeat count overflow");
+                    cmd_rpt_cnt = 0;
+                }
                 cmd_exec = prev_cmd;
                 break;
             case CMD_SRST0:         // JTAG Tap reset command is not expected from host but still we are ready
@@ -291,40 +314,7 @@ static void esp_usb_jtag_task(void *pvParameters)
                     do_jtag_one(pin_levels[cmd_exec].tdo_req, pin_levels[cmd_exec].tms_tdi_mask);
                 }
             } else if (cmd_exec == CMD_FLUSH) {
-                s_total_tdo_bits = ROUND_UP_BITS(s_total_tdo_bits);
-                if (s_usb_sent_bits < s_total_tdo_bits) {
-                    int waiting_to_send_bits = s_total_tdo_bits - s_usb_sent_bits;
-                    while (waiting_to_send_bits > 0) {
-                        int send_bits = waiting_to_send_bits > JTAG_PROTO_MAX_BITS ? JTAG_PROTO_MAX_BITS : waiting_to_send_bits;
-                        esp_err_t send_result = esp_usb_jtag_send_data(s_tdo_bytes + (s_usb_sent_bits / 8), send_bits / 8);
-                        if (send_result != ESP_OK) {
-                            ESP_LOGE(TAG, "JTAG send buffer full, dropping data.");
-                        }
-                        s_usb_sent_bits += send_bits;
-                        waiting_to_send_bits -= send_bits;
-                    }
-                    memset(s_tdo_bytes, 0x00, sizeof(s_tdo_bytes));
-                    s_total_tdo_bits = s_usb_sent_bits = 0;
-                }
-            }
-
-            /* As soon as either DEBUG_PROBE_PACKET_SIZE bytes have been collected or a CMD_FLUSH command is executed,
-                make the usb buffer available for the host to receive.
-            */
-            int waiting_to_send_bits = s_total_tdo_bits - s_usb_sent_bits;
-            if (waiting_to_send_bits >= JTAG_PROTO_MAX_BITS) {
-                int send_bits = ROUND_UP_BITS(waiting_to_send_bits > JTAG_PROTO_MAX_BITS ? JTAG_PROTO_MAX_BITS : waiting_to_send_bits);
-                int n_byte = send_bits / 8;
-                esp_err_t send_result = esp_usb_jtag_send_data(s_tdo_bytes + (s_usb_sent_bits / 8), n_byte);
-                if (send_result != ESP_OK) {
-                    ESP_LOGE(TAG, "JTAG send buffer full, dropping data.");
-                }
-                memset(s_tdo_bytes + (s_usb_sent_bits / 8), 0x00, n_byte);
-                s_usb_sent_bits += send_bits;
-                waiting_to_send_bits -= send_bits;
-                if (waiting_to_send_bits <= 0) {
-                    s_total_tdo_bits = s_usb_sent_bits = 0;
-                }
+                flush_tdo_bytes();
             }
 
             if (cmd < CMD_REP0 && cmd != CMD_FLUSH) {
