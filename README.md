@@ -24,7 +24,10 @@ ESP USB Bridge creates a composite USB device accessible from the PC when they a
 documentation of ESP-IDF for setting up the environment.
 
 - `idf.py set-target` is used to select the chip the firmware is going to be built for. ESP32S2 and ESP32S3 are supported at the moment.
-- `idf.py menuconfig` can be used to change the default configuration. The project-specific settings are in the "Bridge Configuration" sub-menu.
+- `idf.py menuconfig` lets you change the [bridge-to-target pinout](#bridge-to-target-pinout) and other settings:
+  - **Component config → Debug Probe Configuration**: select JTAG (default) or SWD and assign the debug pins.
+  - **Component config → Serial Handler Configuration**: assign the UART, BOOT and RESET pins.
+  - **Bridge Configuration**: configure USB identifiers, LEDs, the mass storage volume label and the magic baud rate.
 - `idf.py build` will build the project binaries.
 - `idf.py -p PORT flash monitor` will flash the Bridge MCU and open the terminal program for monitoring. Please note that PORT is the serial port created by an USB-to-UART chip connected to the serial interface of the bridge MCU (not the direct USB interface provided by bridge MCU). This serial connection has to be established only for flashing. The ESP USB Bridge can work through the USB interface after that.
 
@@ -37,6 +40,25 @@ A simple development board connecting an ESP32-S2 to an ESP32 serving as target 
 Similar boards can be manufactured and flashed with the ESP USB Bridge. The pin numbers, vendor and product identifiers and other settings can be changed in `idf.py menuconfig`.
 
 Please note that every board should have its own vendor and product identifiers. There is also a possibility to register a product identifier under the [Espressif vendor identifier](https://github.com/espressif/usb-pids).
+
+### Bridge-to-Target Pinout
+
+Connect GND on the bridge to GND on the target, then connect the signals for the interfaces you use. The GPIO numbers below refer to the **bridge MCU**, not the target. The defaults are the same for ESP32-S2 and ESP32-S3 unless you use a board-specific configuration such as [ESP-Prog2](sdkconfig.defaults.esp_prog2).
+
+| Interface | Bridge signal | Default GPIO | ESP-Prog2 GPIO | Target signal |
+| --------- | ------------- | ------------ | -------------- | ------------- |
+| SWD       | TMS           | 8            | 4              | SWDIO         |
+| SWD       | TCK           | 10           | 5              | SWCLK         |
+| JTAG      | TMS           | 8            | 4              | TMS           |
+| JTAG      | TCK           | 10           | 5              | TCK           |
+| JTAG      | TDI           | 3            | 7              | TDI           |
+| JTAG      | TDO           | 9            | 6              | TDO           |
+| UART      | TxD           | 5            | 17             | RxD           |
+| UART      | RxD           | 6            | 18             | TxD           |
+| UART      | BOOT          | 4            | 33             | BOOT          |
+| UART      | RESET         | 7            | 21             | RESET (EN)    |
+
+For UART communication alone, you only need TxD, RxD and GND. Connect the active-low BOOT and RESET lines for automatic entry into the target's serial bootloader.
 
 ## Serial Bridge
 
@@ -107,6 +129,8 @@ The JTAG interface might need some additional setup to work. Please consult the 
 ## SWD Bridge
 
 The ESP USB Bridge also provides an ARM Serial Wire Debug (SWD) device using the CMSIS-DAP protocol.
+
+Before building the bridge firmware, select **Component config → Debug Probe Configuration → Debug interface → CMSIS-DAP SWD** in `idf.py menuconfig`. SWD uses the [TMS pin for SWDIO and the TCK pin for SWCLK](#bridge-to-target-pinout). Leave TDI and TDO unconnected for SWD.
 
 On the OpenOCD side, CMSIS-DAP-related updates are continuously synced from the mainline to the Espressif fork. Therefore, it is always recommended to use the latest release or the latest master branch.
 

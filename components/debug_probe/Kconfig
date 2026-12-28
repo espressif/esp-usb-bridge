@@ -30,15 +30,17 @@ menu "Debug Probe Configuration"
             GPIO pin connected to target's TDO (Test Data Output) signal
 
     config DEBUG_PROBE_GPIO_TCK
-        int "GPIO pin for the target TCK signal"
+        int "GPIO pin for the target TCK (JTAG) or SWCLK (SWD) signal"
         default 10
         help
-            GPIO pin connected to target's TCK (Test Clock) signal
+            Connect this pin to the target's TCK (Test Clock) for JTAG
+            or SWCLK (Serial Wire Clock) for SWD.
 
     config DEBUG_PROBE_GPIO_TMS
-        int "GPIO pin for the target TMS signal"
+        int "GPIO pin for the target TMS (JTAG) or SWDIO (SWD) signal"
         default 8
         help
-            GPIO pin connected to target's TMS (Test Mode Select) signal
+            Connect this pin to the target's TMS (Test Mode Select) for JTAG
+            or SWDIO (Serial Wire Data I/O) for SWD.
 
 endmenu
